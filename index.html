@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; frame-src 'self' blob:">
+<title>Private workspace</title>
+<style>
+*{box-sizing:border-box}body{background:#0d1014;color:#eef1f6;font:14px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;margin:0;min-height:100dvh;display:grid;place-items:center;color-scheme:dark}
+main{width:min(100% - 44px,362px);margin:5vh auto 11vh}svg{height:19px;width:19px;stroke:#e0ac6c;fill:none;stroke-width:1.55;stroke-linecap:round}header{display:flex;align-items:center;gap:10px;padding:0 0 16px;border-bottom:1px solid #2a323d;color:#adb7c5;font:11px ui-monospace,Menlo,monospace;text-transform:uppercase;letter-spacing:.12em}
+h1{font-size:28px;font-weight:520;letter-spacing:-.95px;margin:28px 0 22px}
+label{display:block;margin:0 0 7px;color:#c6cdd7;font-weight:500;font-size:13px}div{border:1px solid #3d4651;border-radius:5px;display:flex;background:#14191f}div:focus-within{border-color:#a4c8f2}input,button{border:0;background:none;font:inherit;color:inherit}input{width:100%;min-width:0;padding:12px;outline:none;font-size:16px}button{cursor:pointer;border-radius:4px}button[type=button]{font-size:12px;color:#b4c6dc;padding:0 12px}button[type=submit]{display:flex;justify-content:space-between;align-items:center;width:100%;height:44px;background:#efb576;color:#1a1511;font-weight:600;padding:0 15px;margin-top:14px}button[type=submit]:hover{background:#fac68f}button:disabled{opacity:.65}small{color:#929eaf;display:block;font-size:12px;margin-top:18px}p{font-size:13px;color:#f7a798;margin:10px 0 0}p:empty{display:none}iframe{border:0;width:100%;height:100dvh;position:fixed;inset:0}
+</style>
+</head>
+<body>
+<main>
+<header><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></svg>Private workspace</header>
+<h1>Unlock workspace</h1>
+<form method="post" autocomplete="off">
+<label for="pass">Password</label>
+<div><input id="pass" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required maxlength="200"><button id="toggle" type="button" aria-pressed="false">Show</button></div>
+<p role="alert" id="error"></p>
+<button id="enter" type="submit"><span>Unlock</span><span aria-hidden="true">→</span></button>
+</form>
+<small>Decrypted on this device. Locks after 15 minutes of inactivity or when you reload.</small>
+</main>
+<script>
+'use strict'
+const q=s=>document.querySelector(s),input=q('#pass'),button=q('#enter'),statusMessage=q('#error')
+const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)),utf8=s=>new TextEncoder().encode(s),text=b=>new TextDecoder().decode(b)
+const prefix='ATLAS01\n',rsa={name:'RSA-OAEP',hash:'SHA-256'}
+let session=null,generation=0,busy=false
+function hide(){
+ input.type='password'
+ q('#toggle').textContent='Show'
+ q('#toggle').setAttribute('aria-pressed','false')
+}
+q('#toggle').onclick=()=>{
+ if(input.type==='text')return hide()
+ input.type='text'
+ q('#toggle').textContent='Hide'
+ q('#toggle').setAttribute('aria-pressed','true')
+}
+function lock(message=''){
+ generation++
+ session?.port.close()
+ session?.frame.remove()
+ session=null
+ input.value=''
+ hide()
+ button.disabled=false
+ q('main').hidden=false
+ statusMessage.textContent=message
+}
+function expired(){return session&&Date.now()-session.touched>=900000}
+addEventListener('pagehide',()=>lock())
+addEventListener('pageshow',e=>{if(e.persisted)lock()})
+async function getFile(name){
+ const r=await fetch('./'+name,{redirect:'error',credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(30000)})
+ if(!r.ok)throw Error()
+ return new Uint8Array(await r.arrayBuffer())
+}
+async function revision(){
+ const s=text(await getFile('version.txt')).trim()
+ if(!/^[0-9a-f]{64}$/.test(s))throw Error()
+ return s
+}
+async function payload(version){
+ const b=await getFile('workspace.bin')
+ const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),x=>x.toString(16).padStart(2,'0')).join('')
+ if(version!==digest||text(b.slice(0,8))!==prefix)throw Error()
+ const n=new DataView(b.buffer).getUint32(8)
+ if(n>8192||b.length<=12+n+412)throw Error()
+ return {box:JSON.parse(text(b.slice(12,12+n))),data:b.slice(12+n)}
+}
+async function openBox(encrypted,key,label){
+ return crypto.subtle.decrypt({name:'AES-GCM',iv:encrypted.slice(0,12),additionalData:utf8(label)},key,encrypted.slice(12))
+}
+async function derive(password,box){
+ const base=await crypto.subtle.importKey('raw',utf8(password),'PBKDF2',false,['deriveKey'])
+ const k=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',iterations:600000,salt:bytes(box.salt)},base,{name:'AES-GCM',length:256},false,['decrypt'])
+ const encoded=await openBox(bytes(box.locked),k,prefix)
+ try{return await crypto.subtle.importKey('pkcs8',encoded,rsa,false,['decrypt'])}
+ finally{new Uint8Array(encoded).fill(0)}
+}
+async function unpack(data,key){
+ const raw=await crypto.subtle.decrypt({name:rsa.name},key,data.slice(0,384))
+ const k=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt'])
+ new Uint8Array(raw).fill(0)
+ const content=await openBox(data.slice(384),k,'atlas/view/1')
+ const stream=new Blob([content]).stream().pipeThrough(new DecompressionStream('gzip'))
+ const p=await new Response(stream).json()
+ if(!p.html||!Array.isArray(p.data?.rows)||!p.data?.at)throw Error()
+ return p
+}
+function show(key,version,p){
+ const frame=document.createElement('iframe'),channel=new MessageChannel()
+ frame.title='Unlocked workspace'
+ frame.setAttribute('sandbox','allow-scripts allow-popups allow-popups-to-escape-sandbox')
+ const active=session={frame,key,version,port:channel.port1,touched:Date.now(),at:Date.parse(p.data.at)}
+ active.port.onmessage=({data})=>{
+  if(active!==session)return
+  if(expired()||data==='lock')return lock()
+  if(data==='ready'){active.port.postMessage({kind:'data',data:p.data,senate:p.senate});p=null}
+  if(data==='activity')active.touched=Date.now()
+  if(data==='refresh')update(true)
+ }
+ frame.addEventListener('load',()=>{
+  if(session===active)frame.contentWindow.postMessage({kind:'start'},'*',[channel.port2])
+ },{once:true})
+ frame.srcdoc=p.html
+ q('main').hidden=true
+ document.body.append(frame)
+}
+async function update(requested=false){
+ if(!session)return
+ if(expired())return lock()
+ const active=session
+ if(active.updating)return
+ active.updating=true
+ try{
+  const v=await revision()
+  if(active!==session)return
+  if(v===active.version){active.port.postMessage({kind:'current',requested});return}
+  const p=await unpack((await payload(v)).data,active.key)
+  if(session!==active)return
+  if(Date.parse(p.data.at)<active.at)throw Error()
+  active.version=v
+  active.at=Date.parse(p.data.at)
+  active.port.postMessage({kind:'data',data:p.data,senate:p.senate})
+ }catch{
+  if(active===session)active.port.postMessage({kind:'offline'})
+ }finally{active.updating=false}
+}
+q('form').onsubmit=async e=>{
+ e.preventDefault()
+ if(busy||session||top!==self)return
+ const ticket=generation
+ busy=true
+ button.disabled=true
+ button.firstElementChild.textContent='Unlocking…'
+ statusMessage.textContent=''
+ hide()
+ let fetched=false,pass=input.value.trim()
+ input.value=''
+ try{
+  const v=await revision(),file=await payload(v)
+  fetched=true
+  const key=await derive(pass,file.box)
+  pass=''
+  const data=await unpack(file.data,key)
+  if(ticket===generation)show(key,v,data)
+ }catch{
+  if(ticket===generation)statusMessage.textContent=fetched?'Could not unlock. Check the password and try again.':'Could not load the encrypted update. Try again shortly.'
+ }finally{
+  busy=false
+  button.firstElementChild.textContent='Unlock'
+  button.disabled=false
+ }
+}
+if(top!==self||!isSecureContext||!window.crypto?.subtle||!window.DecompressionStream){
+ button.disabled=true
+ statusMessage.textContent='Open this page directly over HTTPS in an up-to-date browser.'
+}
+setInterval(()=>{if(expired())lock()},5000)
+setInterval(()=>{if(!document.hidden)update()},180000)
+document.addEventListener('visibilitychange',()=>{if(expired())lock();else if(!document.hidden)update()})
+</script>
+</body>
+</html>
